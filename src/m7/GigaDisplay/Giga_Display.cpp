@@ -23,6 +23,8 @@ static Arduino_GigaDisplayTouch TouchDetector;
 
 // Value label of each field's score card, indexed by ScoreFieldId.
 static lv_obj_t *score_cards[FIELD_COUNT];
+// Batter's name label on the cards of fields with a nameCode, else NULL.
+static lv_obj_t *name_labels[FIELD_COUNT];
 static lv_obj_t *lbl_sidebar_log; // the rolling log list
 
 /* -------------------------------------------------------------
@@ -185,6 +187,23 @@ static lv_obj_t* create_card(lv_obj_t *parent, const char *heading, int col, int
     lv_obj_align(lbl_val, LV_ALIGN_CENTER, 0, 10);
 
     return lbl_val;
+}
+
+/* -------------------------------------------------------------
+ * HELPER FUNCTION: ADD THE BATTER'S NAME TO A SCORE CARD
+ * Below the value, up to two lines; a longer name ends in "...".
+ * ------------------------------------------------------------- */
+static lv_obj_t* create_name_label(lv_obj_t *card) {
+    lv_obj_t *lbl_name = lv_label_create(card);
+    lv_label_set_text(lbl_name, ""); // until the app sends a name
+    lv_obj_set_style_text_color(lbl_name, lv_color_hex(0x333333), LV_PART_MAIN);
+    lv_obj_set_style_text_font(lbl_name, &lv_font_montserrat_14, LV_PART_MAIN);
+    lv_obj_set_style_text_align(lbl_name, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_label_set_long_mode(lbl_name, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_size(lbl_name, lv_pct(100), 2 * lv_font_get_line_height(&lv_font_montserrat_14));
+    lv_obj_align(lbl_name, LV_ALIGN_BOTTOM_MID, 0, 0);
+
+    return lbl_name;
 }
 
 /* -------------------------------------------------------------
@@ -362,6 +381,9 @@ static void create_scoreboard_grid() {
         ScoreFieldId field = card_cells[i].field;
         score_cards[field] = create_card(left_panel, SCORE_FIELDS[field].label,
                                          card_cells[i].col, card_cells[i].row);
+        if (SCORE_FIELDS[field].nameCode != nullptr) {
+            name_labels[field] = create_name_label(lv_obj_get_parent(score_cards[field]));
+        }
     }
 
     /* -------------------------------------------------------------
@@ -458,10 +480,18 @@ void append_log_line(const char *new_value) {
  * ------------------------------------------------------------- */
 void show_score_message(const char *message) {
     ScoreFieldId field = findScoreField(message);
-    if (field == FIELD_COUNT || score_cards[field] == NULL) return;
+    ScoreFieldId nameField = findNameField(message);
 
-    // Full value text, e.g. overs "12.3" (the physical board shows only "12").
-    lv_label_set_text(score_cards[field], message + SCORE_CODE_LENGTH);
+    if (field != FIELD_COUNT && score_cards[field] != NULL) {
+        // Full value text, e.g. overs "12.3" (the physical board shows only "12").
+        lv_label_set_text(score_cards[field], message + SCORE_CODE_LENGTH);
+    } else if (nameField != FIELD_COUNT && name_labels[nameField] != NULL) {
+        char name[CORE_LINK_MAX_LINE];
+        parseNameValue(message, name, sizeof(name));
+        lv_label_set_text(name_labels[nameField], name); // empty: no batter in
+    } else {
+        return;
+    }
     // Log the raw message, e.g. "• BTR142".
     append_log_line(message);
 }

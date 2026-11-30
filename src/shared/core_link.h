@@ -28,8 +28,9 @@
 //                      has no USB serial of its own).
 //
 // The M7 also uses these types for lines its BLE thread posts to the UI
-// (see m7/main.cpp): 'V' for scores, 'L' for log lines, 'D' for debug. Plus
-// one UI-only type that never crosses the link:
+// (see m7/main.cpp): 'V' for scores, 'L' for log lines, 'D' for debug.
+// On the M7, 'V' also carries the batters' names ("B1N"/"B2N" + name),
+// which never cross the link. Plus one UI-only type:
 //   'R' + dBm          Signal strength (RSSI) of the connected phone, once a
 //                      second, for the signal chart. BLE_RSSI_NONE when
 //                      nothing is connected.

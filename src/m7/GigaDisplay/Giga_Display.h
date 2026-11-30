@@ -12,9 +12,10 @@ void display_setup();
 // Adds a line to the top of the rolling sidebar log.
 void append_log_line(const char *new_value);
 
-// Applies a score message forwarded by the M4 (raw BLE text: 3-letter
+// Applies a score message from the BLE thread (raw BLE text: 3-letter
 // field code + value, e.g. "BTR142" or "OVB12.3"): sets that field's card
-// and logs the message. Unknown codes are ignored.
+// and logs the message. A batter's name ("B1NTom Smith") goes on that
+// batter's card, below the runs. Unknown codes are ignored.
 void show_score_message(const char *message);
 
 // Adds a point to the BLE signal chart: the connected phone's signal
