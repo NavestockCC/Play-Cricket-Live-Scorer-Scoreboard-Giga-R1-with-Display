@@ -6,9 +6,11 @@
 // <3-letter code><value> message per write, each waiting for the
 // scoreboard's reply before the next, as the app does.
 //
-// It plays a pretend second innings -- a chase of 150 in 20 overs -- one
-// ball at a time, from Serial Monitor commands (115200 baud; type a
-// command and press Enter, ? lists them). Like the app, it sends the
+// It replays a real match, both innings, one ball at a time, from Serial
+// Monitor commands (115200 baud; type a command and press Enter, ? lists
+// them). The match is in real_match.h, which make_match.py writes from a
+// Cricsheet file. A made-up run chase, where you choose what each ball
+// does, is there for quick tests ('m'). Like the app, it sends the
 // whole match state 1.5 s after every (re)connect, then a batch of
 // changes after each ball. Balls played while disconnected are caught up
 // by that full state, as with the app.
@@ -16,7 +18,8 @@
 // The codes, and the order the app sends them in, come from captures of
 // the real app on the scoreboard's debug build. Formats of values the
 // scoreboard doesn't show (bowling figures, last wicket, run rates) are
-// best guesses.
+// best guesses, and so is what's sent for the target in a first innings
+// (0, with the rate and runs needed blank).
 //
 // The scoreboard takes one connection at a time: disconnect the phone
 // first.
@@ -26,6 +29,8 @@
 #include <stdarg.h>
 // For the link's packet size, which ArduinoBLE's public API doesn't cover.
 #include <utility/ATT.h>
+#include "match.h"
+#include "real_match.h"
 
 const char SERVICE_UUID[] = "5a0d6a15-b664-4304-8530-3a0ec53e5bc1";
 const char CHAR_UUID[]    = "df531f62-fc0b-40ce-81b2-32a6262ea440";
@@ -41,25 +46,17 @@ const unsigned long SERIAL_WAIT_MS = 3000;
 
 // Like the app: the full state this long after connecting.
 const unsigned long FULL_STATE_DELAY_MS = 1500;
-// Between balls when it plays by itself ('a').
-const unsigned long AUTO_BALL_INTERVAL_MS = 3000;
+// Between balls when it plays by itself ('a'), unless told otherwise ('a30').
+const int AUTO_BALL_SECONDS = 3;
 // Between the steps of the name test ('t'), to see each on the screen.
 const unsigned long NAME_TEST_STEP_MS = 2500;
 
 /* -------------------------------------------------------------
- * THE PRETEND MATCH
+ * THE MADE-UP MATCH
  * ------------------------------------------------------------- */
-const char BATTING_TEAM[]  = "Lower Wickham CC";
-const char FIELDING_TEAM[] = "Upper Stumpton CC";
-
-const int OVERS = 20;
-const int FIRST_INNINGS_RUNS = 149;    // the fielding team's total
-const int FIRST_INNINGS_WICKETS = 7;
-const int TARGET = FIRST_INNINGS_RUNS + 1;
-
 // Batting order. No. 5's name is longer than the 43 characters the
 // scoreboard keeps, to see it cut, wrapped and ended with "...".
-const char* const BATTERS[11] = {
+static const char* const PRETEND_BATTERS[11] = {
   "Tom Smith", "Will Jones", "Lewis Brown", "Dan Patel",
   "Alexander Montgomery-Fitzwilliam the Third, Esq.",
   "Sam O'Neill", "Raj Krishnamurthy", "Oliver Wright", "Jack Turner",
@@ -67,50 +64,56 @@ const char* const BATTERS[11] = {
 };
 
 // Fielding side: the first two bowl alternate overs, the last keeps wicket.
-const char* const FIELDERS[11] = {
+static const char* const PRETEND_FIELDERS[11] = {
   "Mark Evans", "Rob Hughes", "Pete Morgan", "Simon Lee", "Gary Price",
   "Neil Cooper", "Ian Bell-Ward", "Phil Owen", "Kev Marsh", "Andy Pope",
   "Steve Dyer",
 };
-const int8_t WICKET_KEEPER = 10;
+const int8_t PRETEND_KEEPER = 10;
 
-const int8_t NOBODY = -1;
-const int WICKET = -1; // playBall()'s 'runs' for a ball that takes a wicket
-
-struct Batter {
-  int8_t player; // index in BATTERS, or NOBODY
-  int runs;
-  int balls;
+// A chase of 150 in 20 overs.
+static const Innings PRETEND_INNINGS = {
+  "Lower Wickham CC", "Upper Stumpton CC",
+  PRETEND_BATTERS, 11, PRETEND_FIELDERS, 11,
+  nullptr, 0, 20, 150, 149, 7,
+  "",
 };
 
-struct Bowler {
-  int8_t player; // index in FIELDERS
-  int runs;
-  int wickets;
-};
+const int WICKET = -1; // pretendBall()'s 'runs' for a ball that takes a wicket
 
+/* -------------------------------------------------------------
+ * THE MATCH SO FAR
+ * ------------------------------------------------------------- */
 struct Match {
+  const Innings* innings;
+  int next;           // the ball to play next, in innings->balls
   int runs, wickets;
   int balls;          // legal balls bowled
-  Batter bat[2];      // slot 0 is the app's "B1", slot 1 "B2"
+
+  // By player number.
+  int batRuns[MAX_PLAYERS], batBalls[MAX_PLAYERS];
+  int bowlRuns[MAX_PLAYERS], bowlWickets[MAX_PLAYERS];
+
+  int8_t bat[2];      // who's in: slot 0 is the app's "B1", slot 1 "B2"
   uint8_t striker;    // slot on strike
-  int8_t nextBatter;  // index in BATTERS
-  Bowler bowl[2];     // slot 0 is "F1", slot 1 "F2"
-  uint8_t bowling;    // slot bowling this over
-  char over[20];      // this over so far, e.g. "1 0 4 W "
+  int8_t bowl[2];     // one per end: slot 0 is "F1", slot 1 "F2"
+  int8_t nextBatter;  // made-up match only
+  char over[48];      // this over so far, e.g. "1 1wd 4 W "
+  bool overOpen;      // it has started and isn't finished
   bool finished;
 
   // Last wicket
-  bool anyWicket;
+  int8_t lwPlayer;    // NOBODY until one falls
   int lwScore;        // team score when it fell
-  int8_t lwPlayer;
-  int lwRuns, lwBalls;
-  const char* lwHow;
-  int8_t lwBowler;    // index in FIELDERS, or NOBODY (run out)
-  int8_t lwFielder;   // index in FIELDERS, or NOBODY
+  HowOut lwHow;
+  int8_t lwBowler;    // NOBODY if the bowler gets no credit
+  int8_t lwFielder;
 };
 
 static Match m;
+
+static bool isRealMatch() { return m.innings->balls != nullptr; }
+static bool isFirstInnings() { return m.innings == &REAL_INNINGS[0]; }
 
 /* -------------------------------------------------------------
  * CONNECTION
@@ -124,6 +127,7 @@ static unsigned long fullStateDueAt = 0; // 0: none due
 
 static bool autoPlay = false;
 static unsigned long lastAutoBall = 0;
+static unsigned long autoInterval = AUTO_BALL_SECONDS * 1000UL;
 
 // Prints bytes in quotes, anything that isn't printable ASCII as \xNN,
 // so padding (spaces, CR, LF, NUL) shows.
@@ -192,16 +196,17 @@ static void sendf(const char* code, const char* format, ...) {
 // K on strike (1/0). "B1S", "B2N", ...
 static void sendBatter(uint8_t slot, char field) {
   char code[4] = { 'B', (char)('1' + slot), field, '\0' };
-  const Batter& b = m.bat[slot];
+  int8_t player = m.bat[slot];
+  bool in = player != NOBODY;
 
   switch (field) {
     case 'N':
       // The app sends a space when no batter is in.
-      sendf(code, "%s", b.player != NOBODY ? BATTERS[b.player] : " ");
+      sendf(code, "%s", in ? m.innings->batters[player] : " ");
       break;
-    case 'S': sendf(code, "%d", b.runs); break;
-    case 'B': sendf(code, "%d", b.balls); break;
-    case 'D': sendf(code, "%d", b.player + 1); break;
+    case 'S': sendf(code, "%d", in ? m.batRuns[player] : 0); break;
+    case 'B': sendf(code, "%d", in ? m.batBalls[player] : 0); break;
+    case 'D': sendf(code, "%d", player + 1); break;
     case 'K': sendf(code, "%d", slot == m.striker ? 1 : 0); break;
   }
 }
@@ -209,27 +214,35 @@ static void sendBatter(uint8_t slot, char field) {
 // One field of a bowler: N name, S figures (runs/wickets). "F1N", ...
 static void sendBowler(uint8_t slot, char field) {
   char code[4] = { 'F', (char)('1' + slot), field, '\0' };
-  const Bowler& b = m.bowl[slot];
+  int8_t player = m.bowl[slot];
 
-  if (field == 'N') {
-    sendf(code, "%s", FIELDERS[b.player]);
+  if (player == NOBODY) { // that end's first over is still to come
+    sendf(code, " ");
+  } else if (field == 'N') {
+    sendf(code, "%s", m.innings->fielders[player]);
   } else {
-    sendf(code, "%d/%d", b.runs, b.wickets);
+    sendf(code, "%d/%d", m.bowlRuns[player], m.bowlWickets[player]);
   }
 }
 
 // OVB overs bowled, OVR overs left: "12.3".
 static void sendOvers() {
-  int left = OVERS * 6 - m.balls;
+  int left = m.innings->overs * 6 - m.balls;
   sendf("OVB", "%d.%d", m.balls / 6, m.balls % 6);
   sendf("OVR", "%d.%d", left / 6, left % 6);
 }
 
 // RRQ runs still needed, RRR the rate needed per over: "7.4".
+// Blank in a first innings.
 static void sendChase() {
-  int needed = TARGET - m.runs;
+  if (m.innings->target == 0) {
+    sendf("RRQ", " ");
+    sendf("RRR", " ");
+    return;
+  }
+  int needed = m.innings->target - m.runs;
   if (needed < 0) needed = 0;
-  int left = OVERS * 6 - m.balls;
+  int left = m.innings->overs * 6 - m.balls;
 
   sendf("RRQ", "%d", needed);
   if (left > 0) {
@@ -247,20 +260,26 @@ static void sendTeamScore() {
   sendf("BTW", "%d", m.wickets);
 }
 
+// Indexed by HowOut.
+static const char* const HOW_OUT_TEXT[] = {
+  "", "b", "c", "c & b", "lbw", "st", "hit wicket", "run out", "out",
+};
+
 // LWK score when it fell, LWN batter, LWS "runs (balls)", LWD how out,
 // LWB bowler, LWF fielder.
 static void sendLastWicket() {
-  if (!m.anyWicket) {
+  if (m.lwPlayer == NOBODY) {
     const char* const codes[] = { "LWK", "LWN", "LWS", "LWD", "LWB", "LWF" };
     for (const char* code : codes) sendf(code, " ");
     return;
   }
+  const Innings& innings = *m.innings;
   sendf("LWK", "%d", m.lwScore);
-  sendf("LWN", "%s", BATTERS[m.lwPlayer]);
-  sendf("LWS", "%d (%d)", m.lwRuns, m.lwBalls);
-  sendf("LWD", "%s", m.lwHow);
-  sendf("LWB", "%s", m.lwBowler != NOBODY ? FIELDERS[m.lwBowler] : " ");
-  sendf("LWF", "%s", m.lwFielder != NOBODY ? FIELDERS[m.lwFielder] : " ");
+  sendf("LWN", "%s", innings.batters[m.lwPlayer]);
+  sendf("LWS", "%d (%d)", m.batRuns[m.lwPlayer], m.batBalls[m.lwPlayer]);
+  sendf("LWD", "%s", HOW_OUT_TEXT[m.lwHow]);
+  sendf("LWB", "%s", m.lwBowler != NOBODY ? innings.fielders[m.lwBowler] : " ");
+  sendf("LWF", "%s", m.lwFielder != NOBODY ? innings.fielders[m.lwFielder] : " ");
 }
 
 // Everything, in the order the app sends it after connecting.
@@ -270,8 +289,8 @@ static void sendFullState() {
     return;
   }
   Serial.println(F("Full state, as the app sends after connecting:"));
-  sendf("BTN", "%s", BATTING_TEAM);
-  sendf("FTN", "%s", FIELDING_TEAM);
+  sendf("BTN", "%s", m.innings->battingTeam);
+  sendf("FTN", "%s", m.innings->fieldingTeam);
   sendBatter(0, 'N');
   sendBatter(1, 'N');
   sendBowler(0, 'N');
@@ -289,25 +308,269 @@ static void sendFullState() {
   }
   sendLastWicket();
   sendChase();
-  sendf("BTT", "%d", TARGET);
-  sendf("FTS", "%d/%d", FIRST_INNINGS_RUNS, FIRST_INNINGS_WICKETS);
-  sendf("FTR", "%d", FIRST_INNINGS_RUNS);
-  sendf("FTW", "%d", FIRST_INNINGS_WICKETS);
+  sendf("BTT", "%d", m.innings->target);
+  sendf("FTS", "%d/%d", m.innings->otherRuns, m.innings->otherWickets);
+  sendf("FTR", "%d", m.innings->otherRuns);
+  sendf("FTW", "%d", m.innings->otherWickets);
 }
 
 /* -------------------------------------------------------------
  * PLAYING
  * ------------------------------------------------------------- */
-static void newMatch() {
+// Puts these two at the crease. Whoever was already in keeps their slot; a
+// new batter takes the slot of the one who left. Returns the slots that
+// changed, as bits.
+static uint8_t setBatters(int8_t striker, int8_t nonStriker) {
+  uint8_t changed = 0;
+  for (int8_t player : { striker, nonStriker }) {
+    if (m.bat[0] == player || m.bat[1] == player) continue;
+    uint8_t slot = (m.bat[0] == striker || m.bat[0] == nonStriker) ? 1 : 0;
+    m.bat[slot] = player;
+    changed |= 1 << slot;
+  }
+  m.striker = (m.bat[0] == striker) ? 0 : 1;
+  return changed;
+}
+
+static void startInnings(const Innings& innings) {
   memset(&m, 0, sizeof(m));
-  m.bat[0] = { 0, 0, 0 };
-  m.bat[1] = { 1, 0, 0 };
-  m.striker = 0;
+  m.innings = &innings;
+  m.bat[0] = 0;
+  m.bat[1] = 1;
+  m.bowl[0] = innings.balls ? innings.balls[0].bowler : 0;
+  m.bowl[1] = NOBODY;
   m.nextBatter = 2;
-  m.bowl[0] = { 0, 0, 0 };
-  m.bowl[1] = { 1, 0, 0 };
-  m.bowling = 0;
   m.lwPlayer = m.lwBowler = m.lwFielder = NOBODY;
+  if (innings.balls) setBatters(innings.balls[0].striker, innings.balls[0].nonStriker);
+}
+
+static void printTeams() {
+  Serial.print(m.innings->battingTeam);
+  Serial.print(F(" batting against "));
+  Serial.print(m.innings->fieldingTeam);
+  Serial.println(isRealMatch() ? (isFirstInnings() ? F(" (first innings)") : F(" (second innings)"))
+                               : F(" (made-up match)"));
+}
+
+static void printScoreLine() {
+  Serial.print(m.runs);
+  Serial.print('/');
+  Serial.print(m.wickets);
+  Serial.print(F(" after "));
+  Serial.print(m.balls / 6);
+  Serial.print('.');
+  Serial.print(m.balls % 6);
+  Serial.print(F(" overs"));
+  if (m.innings->target) {
+    Serial.print(F(", chasing "));
+    Serial.print(m.innings->target);
+  }
+  Serial.println();
+}
+
+static int ballTotal(const Ball& b) {
+  return b.batRuns + b.wides + b.noBalls + b.byes + b.legByes;
+}
+
+// What kind of extras a ball had, as short as on a scoresheet; "" if none.
+static const char* extrasText(const Ball& b) {
+  if (b.wides) return "wd";
+  if (b.noBalls) return "nb";
+  if (b.byes) return "b";
+  if (b.legByes) return "lb";
+  return "";
+}
+
+// "Ball 12.3: Bowler to Batter, 4", "..., 1wd", "..., OUT c".
+static void printBall(const Ball& b) {
+  Serial.print(F("Ball "));
+  Serial.print(m.balls / 6);
+  Serial.print('.');
+  Serial.print(m.balls % 6 + 1);
+  Serial.print(F(": "));
+  Serial.print(m.innings->fielders[b.bowler]);
+  Serial.print(F(" to "));
+  Serial.print(m.innings->batters[b.striker]);
+  Serial.print(F(", "));
+  if (b.how == NOT_OUT || ballTotal(b) > 0) {
+    Serial.print(ballTotal(b));
+    Serial.print(extrasText(b));
+    if (b.how != NOT_OUT) Serial.print(F(", "));
+  }
+  if (b.how != NOT_OUT) {
+    Serial.print(m.innings->batters[b.out]);
+    Serial.print(F(" OUT "));
+    Serial.print(HOW_OUT_TEXT[b.how]);
+  }
+  Serial.println();
+}
+
+// Adds one ball to the score. Leaves the batters where they were: who
+// faces next is up to setBatters().
+static void scoreBall(const Ball& b) {
+  uint8_t end = (m.balls / 6) % 2;
+  bool legal = !b.wides && !b.noBalls;
+  int total = ballTotal(b);
+
+  // The first ball of an over: the last one is still shown until now.
+  if (m.balls % 6 == 0 && !m.overOpen) m.over[0] = '\0';
+  m.overOpen = true;
+
+  m.bowl[end] = b.bowler;
+  m.runs += total;
+  m.batRuns[b.striker] += b.batRuns;
+  if (!b.wides) m.batBalls[b.striker]++;
+  m.bowlRuns[b.bowler] += b.batRuns + b.wides + b.noBalls;
+
+  char token[12];
+  if (b.how == NOT_OUT) {
+    snprintf(token, sizeof(token), "%d%s ", total, extrasText(b));
+  } else if (total > 0) {
+    snprintf(token, sizeof(token), "%dW ", total);
+  } else {
+    strcpy(token, "W ");
+  }
+  strncat(m.over, token, sizeof(m.over) - strlen(m.over) - 1);
+
+  if (b.how != NOT_OUT) {
+    bool credited = b.how != RUN_OUT && b.how != OTHER_OUT;
+    m.wickets++;
+    if (credited) m.bowlWickets[b.bowler]++;
+    m.lwPlayer = b.out;
+    m.lwScore = m.runs;
+    m.lwHow = b.how;
+    m.lwBowler = credited ? b.bowler : NOBODY;
+    m.lwFielder = b.fielder;
+  }
+
+  if (legal) m.balls++;
+  if (legal && m.balls % 6 == 0) m.overOpen = false;
+}
+
+// Moves past the ball just played: who's at the crease for the next one.
+// Returns the slots that got a new batter, as bits.
+static uint8_t moveOn(const Ball& b) {
+  if (isRealMatch()) {
+    if (++m.next >= m.innings->ballCount) {
+      m.finished = true;
+      return 0;
+    }
+    const Ball& next = m.innings->balls[m.next];
+    return setBatters(next.striker, next.nonStriker);
+  }
+
+  m.finished = m.runs >= m.innings->target || m.wickets == 10 ||
+               m.balls == m.innings->overs * 6;
+  if (m.wickets == 10) return 0;
+
+  // New batters face the next ball; odd runs and the end of an over
+  // change ends.
+  int8_t striker = b.striker, nonStriker = b.nonStriker;
+  if (b.how != NOT_OUT) striker = m.nextBatter++;
+  bool swap = b.batRuns % 2 == 1;
+  if (m.balls % 6 == 0) swap = !swap;
+  return swap ? setBatters(nonStriker, striker) : setBatters(striker, nonStriker);
+}
+
+static const char* resultText() {
+  if (isRealMatch()) return m.innings->result;
+  if (m.runs >= m.innings->target) return "Target reached: won.";
+  return m.wickets == 10 ? "All out: lost." : "Out of overs: lost.";
+}
+
+// Plays one ball and sends the changes the app sends for it.
+static void playBall(const Ball& b) {
+  uint8_t end = (m.balls / 6) % 2;
+  uint8_t facing = m.striker;
+  bool newBowler = m.bowl[end] != b.bowler;
+
+  printBall(b);
+  if (!linked) {
+    Serial.println(F("  (not connected: sent with the full state on reconnecting)"));
+  }
+  scoreBall(b);
+
+  if (newBowler) sendBowler(end, 'N');
+  sendf("COV", "%s", m.over);
+  sendOvers();
+  sendChase();
+  sendTeamScore();
+  sendBatter(facing, 'S');
+  sendBatter(facing, 'B');
+  sendBowler(end, 'S');
+
+  if (b.how != NOT_OUT) {
+    // Off the field, then the last-wicket card, then whoever comes in.
+    uint8_t outSlot = (m.bat[0] == b.out) ? 0 : 1;
+    m.bat[outSlot] = NOBODY;
+    sendBatter(outSlot, 'N');
+    sendLastWicket();
+  }
+
+  uint8_t changed = moveOn(b);
+  for (uint8_t slot = 0; slot < 2; slot++) {
+    if (!(changed & (1 << slot))) continue;
+    sendBatter(slot, 'N');
+    sendBatter(slot, 'D');
+    sendBatter(slot, 'S');
+    sendBatter(slot, 'B');
+  }
+  sendBatter(0, 'K');
+  sendBatter(1, 'K');
+
+  Serial.print(F("  "));
+  printScoreLine();
+  if (m.finished) {
+    Serial.print(F("  "));
+    Serial.println(resultText());
+    if (!isFirstInnings()) autoPlay = false;
+  }
+}
+
+static void beginInnings(const Innings& innings) {
+  startInnings(innings);
+  printTeams();
+  sendFullState();
+}
+
+// The next ball of the real match; after the first innings, the start of
+// the second.
+static void playNextRealBall() {
+  if (!m.finished) {
+    playBall(m.innings->balls[m.next]);
+  } else if (isFirstInnings()) {
+    beginInnings(REAL_INNINGS[1]);
+  } else {
+    Serial.println(F("The match is over: n starts it again."));
+  }
+}
+
+// A ball of the made-up match: 'runs' off the bat (0-6), or WICKET.
+static void playPretendBall(int runs) {
+  if (m.finished) {
+    Serial.println(F("The innings is over: n starts a new match."));
+    return;
+  }
+  Ball b = {};
+  b.bowler = (m.balls / 6) % 2;
+  b.striker = m.bat[m.striker];
+  b.nonStriker = m.bat[m.striker ^ 1];
+  b.how = NOT_OUT;
+  b.out = b.fielder = NOBODY;
+
+  if (runs == WICKET) {
+    static const HowOut HOW[] = { BOWLED, LBW, CAUGHT, CAUGHT, RUN_OUT, STUMPED };
+    b.how = HOW[random(sizeof(HOW) / sizeof(HOW[0]))];
+    b.out = b.striker;
+    if (b.how == STUMPED) {
+      b.fielder = PRETEND_KEEPER;
+    } else if (b.how == CAUGHT || b.how == RUN_OUT) {
+      b.fielder = (int8_t)random(2, 11); // not the bowlers
+    }
+  } else {
+    b.batRuns = runs;
+  }
+  playBall(b);
 }
 
 // A ball as a scorer might see it: mostly dots and singles.
@@ -322,143 +585,36 @@ static int randomOutcome() {
   return 6;
 }
 
-// The striker is out: records how, for the last-wicket messages.
-static void takeWicket(Batter& striker, Bowler& bowler) {
-  static const char* const HOW[] = { "b", "lbw", "c", "c", "run out", "st" };
-  const char* how = HOW[random(sizeof(HOW) / sizeof(HOW[0]))];
-  bool runOut = strcmp(how, "run out") == 0;
-
-  m.wickets++;
-  if (!runOut) bowler.wickets++;
-
-  m.anyWicket = true;
-  m.lwScore = m.runs;
-  m.lwPlayer = striker.player;
-  m.lwRuns = striker.runs;
-  m.lwBalls = striker.balls;
-  m.lwHow = how;
-  m.lwBowler = runOut ? NOBODY : bowler.player;
-  if (strcmp(how, "st") == 0) {
-    m.lwFielder = WICKET_KEEPER;
-  } else if (strcmp(how, "c") == 0 || runOut) {
-    m.lwFielder = (int8_t)random(2, 11); // not the bowlers
+static void playNextBall() {
+  if (isRealMatch()) {
+    playNextRealBall();
   } else {
-    m.lwFielder = NOBODY;
+    playPretendBall(randomOutcome());
   }
 }
 
-static void printScoreLine() {
-  Serial.print(m.runs);
-  Serial.print('/');
-  Serial.print(m.wickets);
-  Serial.print(F(" after "));
-  Serial.print(m.balls / 6);
-  Serial.print('.');
-  Serial.print(m.balls % 6);
-  Serial.print(F(" overs, chasing "));
-  Serial.println(TARGET);
+// Plays on to the end of the over.
+static void playOver() {
+  do {
+    playNextBall();
+    BLE.poll();
+  } while (!m.finished && m.overOpen);
 }
 
-// Plays one ball: 'runs' off the bat (0-6), or WICKET. Sends the changes
-// the app sends for it.
-static void playBall(int runs) {
-  if (m.finished) {
-    Serial.println(F("The innings is over: n starts a new match."));
-    return;
+// Jumps to where the real innings stood after 'balls' legal balls (or its
+// end, if it was shorter), then sends it all at once.
+static void goToBall(int balls) {
+  startInnings(*m.innings);
+  while (m.balls < balls && !m.finished) {
+    const Ball& b = m.innings->balls[m.next];
+    scoreBall(b);
+    if (b.how != NOT_OUT) m.bat[m.bat[0] == b.out ? 0 : 1] = NOBODY;
+    moveOn(b);
   }
-
-  bool wicket = (runs == WICKET);
-  if (wicket) runs = 0;
-  uint8_t outSlot = m.striker;
-  Batter& striker = m.bat[outSlot];
-  Bowler& bowler = m.bowl[m.bowling];
-
-  if (m.balls % 6 == 0) m.over[0] = '\0'; // first ball of an over
-  m.balls++;
-  striker.balls++;
-  m.runs += runs;
-  striker.runs += runs;
-  bowler.runs += runs;
-
-  char token[4];
-  if (wicket) {
-    strcpy(token, "W ");
-  } else {
-    snprintf(token, sizeof(token), "%d ", runs);
-  }
-  strncat(m.over, token, sizeof(m.over) - strlen(m.over) - 1);
-
-  Serial.print(F("Ball "));
-  Serial.print((m.balls - 1) / 6);
-  Serial.print('.');
-  Serial.print((m.balls - 1) % 6 + 1);
-  Serial.print(F(": "));
-  Serial.print(FIELDERS[bowler.player]);
-  Serial.print(F(" to "));
-  Serial.print(BATTERS[striker.player]);
-  if (wicket) {
-    takeWicket(striker, bowler);
-    Serial.print(F(", OUT "));
-    Serial.println(m.lwHow);
-  } else {
-    Serial.print(F(", "));
-    Serial.print(runs);
-    Serial.println(runs == 1 ? F(" run") : F(" runs"));
-  }
-  if (!linked) {
-    Serial.println(F("  (not connected: sent with the full state on reconnecting)"));
-  }
-
-  sendf("COV", "%s", m.over);
-  sendOvers();
-  sendChase();
-  sendTeamScore();
-  sendBatter(outSlot, 'S');
-  sendBatter(outSlot, 'B');
-  sendBowler(m.bowling, 'S');
-
-  if (wicket) {
-    // Off the field, then the last-wicket card, then whoever comes in.
-    striker.player = NOBODY;
-    sendBatter(outSlot, 'N');
-    sendLastWicket();
-    if (m.wickets < 10 && m.nextBatter < 11) {
-      striker = { m.nextBatter++, 0, 0 };
-      sendBatter(outSlot, 'N');
-      sendBatter(outSlot, 'D');
-      sendBatter(outSlot, 'S');
-      sendBatter(outSlot, 'B');
-    }
-  }
-
-  // New batters face the next ball; odd runs and the end of an over
-  // change ends.
-  bool overDone = (m.balls % 6 == 0);
-  if (!wicket && runs % 2 == 1) m.striker ^= 1;
-  if (overDone) m.striker ^= 1;
-  sendBatter(0, 'K');
-  sendBatter(1, 'K');
-
-  const __FlashStringHelper* result = nullptr;
-  if (m.runs >= TARGET) {
-    result = F("Target reached: won.");
-  } else if (m.wickets == 10) {
-    result = F("All out: lost.");
-  } else if (m.balls == OVERS * 6) {
-    result = F("Out of overs: lost.");
-  }
-
-  Serial.print(F("  "));
+  printTeams();
   printScoreLine();
-  if (result) {
-    Serial.print(F("  "));
-    Serial.println(result);
-    m.finished = true;
-    autoPlay = false;
-  } else if (overDone) {
-    m.bowling ^= 1;
-    Serial.println(F("  End of the over: the other bowler is on."));
-  }
+  if (m.finished) Serial.println(resultText());
+  sendFullState();
 }
 
 // Waits while keeping the Bluetooth link serviced.
@@ -531,13 +687,17 @@ static void sendRaw(const char* text) {
  * ------------------------------------------------------------- */
 static void printHelp() {
   Serial.println(F("Commands (type, then Enter):"));
-  Serial.println(F("  b      bowl a ball: random dot, runs, boundary or wicket"));
-  Serial.println(F("  0..6   bowl a ball that scores that many runs"));
-  Serial.println(F("  w      bowl a ball that takes a wicket"));
-  Serial.println(F("  a      play by itself, a ball every 3 s (a again stops)"));
+  Serial.println(F("  b      bowl the next ball"));
+  Serial.println(F("  o      bowl to the end of the over"));
+  Serial.println(F("  a      play by itself, a ball every 3 s (a again stops);"));
+  Serial.println(F("         a30: every 30 s, about the pace of a real match"));
+  Serial.println(F("  g35    go to 35 overs into this innings (g35.2: 35.2 overs)"));
+  Serial.println(F("  i1 i2  go to the start of the first or second innings"));
+  Serial.println(F("  n      start the match again"));
+  Serial.println(F("  m      switch between the real match and a made-up one"));
+  Serial.println(F("  0..6 w in the made-up match: bowl that many runs, or a wicket"));
   Serial.println(F("  r      resend the full state (as after connecting)"));
   Serial.println(F("  t      name test: long, padded and empty batter names"));
-  Serial.println(F("  n      new match from 0/0"));
   Serial.println(F("  d      disconnect (it reconnects and resends, like the app)"));
   Serial.println(F("  s      status"));
   Serial.println(F("  ?      this list"));
@@ -555,23 +715,37 @@ static void printStatus() {
   } else {
     Serial.println(F("Not connected: looking for the scoreboard."));
   }
+  if (isRealMatch()) Serial.println(REAL_MATCH_TITLE);
+  printTeams();
   printScoreLine();
   for (uint8_t slot = 0; slot < 2; slot++) {
-    const Batter& b = m.bat[slot];
+    int8_t player = m.bat[slot];
     Serial.print(slot == 0 ? F("  Bat A: ") : F("  Bat B: "));
-    if (b.player == NOBODY) {
+    if (player == NOBODY) {
       Serial.println(F("(none)"));
       continue;
     }
-    Serial.print(BATTERS[b.player]);
+    Serial.print(m.innings->batters[player]);
     Serial.print(' ');
-    Serial.print(b.runs);
+    Serial.print(m.batRuns[player]);
     if (slot == m.striker) Serial.print('*');
     Serial.print(F(" ("));
-    Serial.print(b.balls);
+    Serial.print(m.batBalls[player]);
     Serial.println(')');
   }
   Serial.println(autoPlay ? F("Playing by itself.") : F("Waiting for commands."));
+}
+
+static void startAutoPlay() {
+  autoPlay = !m.finished || isFirstInnings();
+  lastAutoBall = millis();
+  if (!autoPlay) {
+    Serial.println(F("The match is over: n starts it again."));
+    return;
+  }
+  Serial.print(F("Playing by itself, a ball every "));
+  Serial.print(autoInterval / 1000);
+  Serial.println(F(" s."));
 }
 
 static void handleCommand(const char* line) {
@@ -580,26 +754,59 @@ static void handleCommand(const char* line) {
     return;
   }
   char command = line[0];
-  if (line[1] != '\0') command = '\0'; // more than one letter: unknown
+  const char* rest = line + 1;
 
-  if (command >= '0' && command <= '6') {
-    playBall(command - '0');
+  // The commands that take a number.
+  if (command == 'g' && *rest >= '0' && *rest <= '9') {
+    const char* point = strchr(rest, '.');
+    int balls = atoi(rest) * 6 + (point ? atoi(point + 1) : 0);
+    if (isRealMatch()) {
+      goToBall(balls);
+    } else {
+      Serial.println(F("Only in the real match: m switches to it."));
+    }
+    return;
+  }
+  if (command == 'i' && (*rest == '1' || *rest == '2') && rest[1] == '\0') {
+    beginInnings(REAL_INNINGS[*rest - '1']);
+    return;
+  }
+  if (command == 'a' && *rest) {
+    int seconds = atoi(rest);
+    if (seconds > 0) {
+      autoInterval = seconds * 1000UL;
+      startAutoPlay();
+      return;
+    }
+  }
+  if (*rest) command = '\0'; // anything else longer than a letter: unknown
+
+  if ((command >= '0' && command <= '6') || command == 'w') {
+    if (isRealMatch()) {
+      Serial.println(F("Only in the made-up match: m switches to it."));
+    } else {
+      playPretendBall(command == 'w' ? WICKET : command - '0');
+    }
     return;
   }
   switch (command) {
-    case 'b': playBall(randomOutcome()); break;
-    case 'w': playBall(WICKET); break;
+    case 'b': playNextBall(); break;
+    case 'o': playOver(); break;
     case 'a':
-      autoPlay = !autoPlay && !m.finished;
-      lastAutoBall = millis();
-      Serial.println(autoPlay ? F("Playing by itself.") : F("Stopped."));
+      if (autoPlay) {
+        autoPlay = false;
+        Serial.println(F("Stopped."));
+      } else {
+        autoInterval = AUTO_BALL_SECONDS * 1000UL;
+        startAutoPlay();
+      }
       break;
     case 'r': sendFullState(); break;
     case 't': nameTest(); break;
-    case 'n':
-      newMatch();
-      Serial.println(F("New match."));
-      sendFullState();
+    case 'n': beginInnings(isRealMatch() ? REAL_INNINGS[0] : PRETEND_INNINGS); break;
+    case 'm':
+      autoPlay = false;
+      beginInnings(isRealMatch() ? PRETEND_INNINGS : REAL_INNINGS[0]);
       break;
     case 'd':
       if (linked) {
@@ -694,9 +901,11 @@ void setup() {
   Serial.println();
   Serial.println(F("Play-Cricket app simulator"));
 
+  Serial.println(REAL_MATCH_TITLE);
+
   // No randomSeed(): without one, random() uses the ESP32's hardware
   // random numbers.
-  newMatch();
+  startInnings(REAL_INNINGS[0]);
 
   if (!BLE.begin()) {
     Serial.println(F("BLE.begin() failed. Press the reset button to try again."));
@@ -732,8 +941,8 @@ void loop() {
 
   readSerial();
 
-  if (autoPlay && millis() - lastAutoBall >= AUTO_BALL_INTERVAL_MS) {
+  if (autoPlay && millis() - lastAutoBall >= autoInterval) {
     lastAutoBall = millis();
-    playBall(randomOutcome());
+    playNextBall();
   }
 }
