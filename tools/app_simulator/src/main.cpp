@@ -1,4 +1,4 @@
-// Play-Cricket app simulator, for an Arduino UNO WiFi Rev2.
+// Play-Cricket app simulator, for an Arduino Nano ESP32.
 //
 // Connects to the scoreboard ("PlayCricketScorer") over Bluetooth LE and
 // sends what the Play-Cricket Scorer app sends in its "Generic" scoreboard
@@ -26,22 +26,18 @@
 #include <stdarg.h>
 // For the link's packet size, which ArduinoBLE's public API doesn't cover.
 #include <utility/ATT.h>
-#include <utility/HCI.h>
 
 const char SERVICE_UUID[] = "5a0d6a15-b664-4304-8530-3a0ec53e5bc1";
 const char CHAR_UUID[]    = "df531f62-fc0b-40ce-81b2-32a6262ea440";
 
-// Packet size (ATT MTU) asked for on connect. On AVR boards ArduinoBLE
-// leaves it at Bluetooth's minimum, 23, which cuts every write to 20
-// bytes (names to 17 letters). 64 allows 61-byte writes -- more than the
-// 46 characters the scoreboard keeps -- yet stays small for this board's
-// 6 KB of RAM (ArduinoBLE puts buffers this size on the stack).
-const uint16_t WANTED_MTU = 64;
-const uint16_t MIN_MTU = 23;   // Bluetooth's minimum
+const uint16_t MIN_MTU = 23;   // Bluetooth's minimum packet size (ATT MTU)
 const int WRITE_OVERHEAD = 3;  // bytes of a packet a write's header takes
 
-// Longest message sent, incl. '\0'.
-const int MAX_MESSAGE = WANTED_MTU - WRITE_OVERHEAD + 1;
+// Longest message sent: what the scoreboard's characteristic takes.
+const int MAX_MESSAGE = 200;
+
+// How long to wait at startup for Serial Monitor to open. It runs without.
+const unsigned long SERIAL_WAIT_MS = 3000;
 
 // Like the app: the full state this long after connecting.
 const unsigned long FULL_STATE_DELAY_MS = 1500;
@@ -178,7 +174,7 @@ static bool writeMessage(const char* data, int length) {
 
 // Sends <code><value>, the value from a printf-style format.
 static void sendf(const char* code, const char* format, ...) {
-  char message[MAX_MESSAGE];
+  char message[MAX_MESSAGE + 1];
   int used = snprintf(message, sizeof(message), "%s", code);
 
   va_list args;
@@ -512,7 +508,7 @@ static void sendRaw(const char* text) {
     Serial.println(F("Not connected: not sent."));
     return;
   }
-  char message[80];
+  char message[MAX_MESSAGE];
   int length = 0;
   for (const char* p = text; *p && length < (int)sizeof(message); p++) {
     char c = *p;
@@ -625,7 +621,7 @@ static void handleCommand(const char* line) {
 }
 
 static void readSerial() {
-  static char line[80];
+  static char line[2 * MAX_MESSAGE]; // room for \r, \n... escapes
   static int length = 0;
 
   while (Serial.available()) {
@@ -693,31 +689,18 @@ static void connectTo(BLEDevice device) {
  * ------------------------------------------------------------- */
 void setup() {
   Serial.begin(115200);
-  delay(500);
+  unsigned long start = millis();
+  while (!Serial && millis() - start < SERIAL_WAIT_MS) delay(10);
   Serial.println();
   Serial.println(F("Play-Cricket app simulator"));
 
-  randomSeed(analogRead(A0) ^ micros());
+  // No randomSeed(): without one, random() uses the ESP32's hardware
+  // random numbers.
   newMatch();
 
   if (!BLE.begin()) {
-    Serial.println(F("BLE.begin() failed. The WiFi/BLE module may need newer"));
-    Serial.println(F("firmware: Arduino IDE > Tools > Firmware Updater."));
-    while (true) {}
-  }
-
-  // What ArduinoBLE does on other boards, capped at WANTED_MTU: a packet
-  // can't be bigger than the radio's buffer, less 9 bytes of headers.
-  uint16_t packetLength;
-  uint8_t packets;
-  if (HCI.readLeBufferSize(packetLength, packets) == 0) {
-    uint16_t mtu = packetLength > 9 ? packetLength - 9 : MIN_MTU;
-    if (mtu > WANTED_MTU) mtu = WANTED_MTU;
-    if (mtu > MIN_MTU) ATT.setMaxMtu(mtu);
-    Serial.print(F("Radio packets: "));
-    Serial.print(packetLength);
-    Serial.print(F(" bytes; asking for a packet size of "));
-    Serial.println(mtu > MIN_MTU ? mtu : MIN_MTU);
+    Serial.println(F("BLE.begin() failed. Press the reset button to try again."));
+    while (true) delay(1000);
   }
 
   printHelp();
