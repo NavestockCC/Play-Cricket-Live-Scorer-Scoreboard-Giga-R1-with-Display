@@ -28,6 +28,7 @@
 
 #include <Arduino.h>
 #include <ArduinoBLE.h>
+#include <esp32-hal-tinyusb.h>
 #include <stdarg.h>
 // For the link's packet size, which ArduinoBLE's public API doesn't cover.
 #include <utility/ATT.h>
@@ -905,6 +906,61 @@ static void connectTo(BLEDevice device) {
 }
 
 /* -------------------------------------------------------------
+ * USB AFTER THE COMPUTER SLEEPS
+ * ------------------------------------------------------------- */
+// When the computer wakes up, the board's USB port can be left dead: no
+// serial output, commands or uploads until a reset, though the match plays
+// on. Leaving the USB bus and joining it again, as if the cable had been
+// pulled, makes the computer set the port up afresh.
+const unsigned long USB_SETTLE_MS = 1000; // after waking, before leaving
+const unsigned long USB_AWAY_MS = 500;    // off the bus
+const unsigned long USB_RETRY_MS = 10000; // for the computer to set it up
+
+static void keepUsbAlive() {
+  enum State { UP, ASLEEP, SETTLING, AWAY, REJOINING };
+  static State state = UP;
+  static unsigned long since = 0;
+  static bool wasUp = false; // never on a charger: nothing to keep alive
+
+  if (tud_mounted()) wasUp = true;
+  if (!wasUp) return;
+
+  unsigned long now = millis();
+  State next = state;
+  switch (state) {
+    case UP:
+      if (tud_suspended()) next = ASLEEP;
+      else if (!tud_mounted()) next = SETTLING;
+      break;
+    case ASLEEP:
+      if (!tud_suspended()) next = SETTLING;
+      break;
+    case SETTLING:
+      if (tud_suspended()) next = ASLEEP;
+      else if (now - since >= USB_SETTLE_MS) {
+        tud_disconnect();
+        next = AWAY;
+      }
+      break;
+    case AWAY:
+      if (now - since >= USB_AWAY_MS) {
+        tud_connect();
+        next = REJOINING;
+      }
+      break;
+    case REJOINING:
+      if (tud_mounted()) next = UP;
+      else if (tud_suspended()) next = ASLEEP;
+      else if (now - since >= USB_RETRY_MS) next = SETTLING;
+      break;
+  }
+  if (next != state) {
+    state = next;
+    since = now;
+  }
+}
+
+/* -------------------------------------------------------------
  * SETUP AND LOOP
  * ------------------------------------------------------------- */
 void setup() {
@@ -935,6 +991,7 @@ void setup() {
 
 void loop() {
   BLE.poll();
+  keepUsbAlive();
 
   if (linked && !scoreboard.connected()) {
     linked = false;
