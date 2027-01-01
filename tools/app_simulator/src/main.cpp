@@ -6,14 +6,16 @@
 // <3-letter code><value> message per write, each waiting for the
 // scoreboard's reply before the next, as the app does.
 //
-// It replays a real match, both innings, one ball at a time, from Serial
-// Monitor commands (115200 baud; type a command and press Enter, ? lists
-// them). The match is in real_match.h, which make_match.py writes from a
-// Cricsheet file. A made-up run chase, where you choose what each ball
-// does, is there for quick tests ('m'). Like the app, it sends the
-// whole match state 1.5 s after every (re)connect, then a batch of
-// changes after each ball. Balls played while disconnected are caught up
-// by that full state, as with the app.
+// It replays a real match, both innings, one ball at a time, starting as
+// soon as the board has power and taking about as long as the match did
+// (MATCH_HOURS). Serial Monitor commands control it (115200 baud; type a
+// command and press Enter, ? lists them). The match is in real_match.h,
+// which make_match.py writes from a Cricsheet file. A made-up run chase,
+// where you choose what each ball does, is there for quick tests ('m').
+//
+// Like the app, it sends the whole match state 1.5 s after every
+// (re)connect, then a batch of changes after each ball. Balls played while
+// disconnected are caught up by that full state, as with the app.
 //
 // The codes, and the order the app sends them in, come from captures of
 // the real app on the scoreboard's debug build. Formats of values the
@@ -46,8 +48,11 @@ const unsigned long SERIAL_WAIT_MS = 3000;
 
 // Like the app: the full state this long after connecting.
 const unsigned long FULL_STATE_DELAY_MS = 1500;
-// Between balls when it plays by itself ('a'), unless told otherwise ('a30').
-const int AUTO_BALL_SECONDS = 3;
+// How long the real match takes when it plays by itself, both innings. The
+// balls are spread evenly over it. 'a3' plays a ball every 3 s instead.
+const float MATCH_HOURS = 4;
+// Between balls of the made-up match.
+const int PRETEND_BALL_SECONDS = 3;
 // Between the steps of the name test ('t'), to see each on the screen.
 const unsigned long NAME_TEST_STEP_MS = 2500;
 
@@ -127,7 +132,7 @@ static unsigned long fullStateDueAt = 0; // 0: none due
 
 static bool autoPlay = false;
 static unsigned long lastAutoBall = 0;
-static unsigned long autoInterval = AUTO_BALL_SECONDS * 1000UL;
+static unsigned long autoInterval = 0; // ms between balls
 
 // Prints bytes in quotes, anything that isn't printable ASCII as \xNN,
 // so padding (spaces, CR, LF, NUL) shows.
@@ -689,8 +694,8 @@ static void printHelp() {
   Serial.println(F("Commands (type, then Enter):"));
   Serial.println(F("  b      bowl the next ball"));
   Serial.println(F("  o      bowl to the end of the over"));
-  Serial.println(F("  a      play by itself, a ball every 3 s (a again stops);"));
-  Serial.println(F("         a30: every 30 s, about the pace of a real match"));
+  Serial.println(F("  a      stop playing by itself, or carry on at match pace"));
+  Serial.println(F("  a3     play by itself, a ball every 3 s (any number of seconds)"));
   Serial.println(F("  g35    go to 35 overs into this innings (g35.2: 35.2 overs)"));
   Serial.println(F("  i1 i2  go to the start of the first or second innings"));
   Serial.println(F("  n      start the match again"));
@@ -736,6 +741,14 @@ static void printStatus() {
   Serial.println(autoPlay ? F("Playing by itself.") : F("Waiting for commands."));
 }
 
+// Between balls, unless told otherwise. The real match has one more step
+// than it has balls: the change of innings.
+static unsigned long usualInterval() {
+  if (!isRealMatch()) return PRETEND_BALL_SECONDS * 1000UL;
+  int steps = REAL_INNINGS[0].ballCount + 1 + REAL_INNINGS[1].ballCount;
+  return (unsigned long)(MATCH_HOURS * 3600 * 1000 / steps);
+}
+
 static void startAutoPlay() {
   autoPlay = !m.finished || isFirstInnings();
   lastAutoBall = millis();
@@ -744,7 +757,7 @@ static void startAutoPlay() {
     return;
   }
   Serial.print(F("Playing by itself, a ball every "));
-  Serial.print(autoInterval / 1000);
+  Serial.print((autoInterval + 500) / 1000);
   Serial.println(F(" s."));
 }
 
@@ -797,7 +810,7 @@ static void handleCommand(const char* line) {
         autoPlay = false;
         Serial.println(F("Stopped."));
       } else {
-        autoInterval = AUTO_BALL_SECONDS * 1000UL;
+        autoInterval = usualInterval();
         startAutoPlay();
       }
       break;
@@ -913,6 +926,11 @@ void setup() {
   }
 
   printHelp();
+
+  // Starts the match straight away, with or without a computer or the
+  // scoreboard: the full state catches the scoreboard up when it connects.
+  autoInterval = usualInterval();
+  startAutoPlay();
 }
 
 void loop() {
